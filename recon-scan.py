@@ -1,33 +1,24 @@
 #!/usr/bin/env python3
 """
-recon-scan.py — Alat PERTAHANAN (recon) untuk memetakan permukaan serangan
-remote sebuah domain: subdomain, DNS records, dan status HTTP endpoint.
-Menggunakan teknik non-destruktif (DNS query + HTTP HEAD/GET).
+Defensive domain reconnaissance helper.
 
-Hasil:
-  - Subdomain & DNS records (A, AAAA, CNAME, MX, TXT)
-  - Status HTTP / teknologi / redirect untuk tiap host
-  - Laporan JSON + laporan HTML interaktif (visualisasi)
-
-Pemakaian:
-    python3 recon-scan.py <domain> [--wordlist file.txt]
-    python3 recon-scan.py example.com --report out.json
-    python3 recon-scan.py example.com --html report.html
-
-CATATAN: Hanya untuk target yang Anda berwenang uji (milik sendiri / bug bounty
-in-scope). Jangan memindai domain milik orang lain tanpa izin.
+Enumerates a bounded subdomain wordlist, resolves A/AAAA addresses using the
+system resolver, and performs lightweight HTTP(S) probes. It does not exploit
+services. Use only for assets you own or are explicitly authorized to test.
 """
 
-import os
-import sys
-import json
-import socket
 import argparse
 import datetime
-import urllib.request
+import html
+import json
+import re
+import socket
 import ssl
+import sys
+import urllib.error
+import urllib.request
+from collections import Counter
 
-# Wordlist subdomain umum (non-destruktif, kuantitas wajar).
 DEFAULT_WORDLIST = [
     "www", "mail", "ftp", "admin", "api", "dev", "staging", "test", "beta",
     "portal", "secure", "login", "sso", "vpn", "remote", "webmail", "cpanel",
@@ -39,290 +30,323 @@ DEFAULT_WORDLIST = [
     "beta2", "qa", "uat", "sandbox", "prod", "production", "stage",
 ]
 
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}\.?$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.?$",
+    re.I,
+)
 
-def resolve(host, timeout=3):
-    """Resolve host -> list (type, value). Mengembalikan list records."""
+
+def normalize_domain(value):
+    domain = (value or "").strip().lower().rstrip(".")
+    if "://" in domain or "/" in domain or ":" in domain:
+        raise ValueError("masukkan nama domain saja, tanpa scheme/path/port")
+    if not DOMAIN_RE.fullmatch(domain):
+        raise ValueError("format domain tidak valid")
+    return domain
+
+
+def resolve(host):
+    """Resolve A/AAAA-style addresses via the system resolver."""
     records = []
     try:
-        for info in socket.getaddrinfo(host, None, socket.AF_UNSPEC):
-            family = "IPv4" if info[0] == socket.AF_INET else "IPv6"
-            addr = info[4][0]
-            if (family, addr) not in records:
-                records.append((family, addr))
+        infos = socket.getaddrinfo(host, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
     except socket.gaierror:
-        pass
+        return records
+
+    for info in infos:
+        if info[0] == socket.AF_INET:
+            family = "IPv4"
+        elif info[0] == socket.AF_INET6:
+            family = "IPv6"
+        else:
+            continue
+        address = info[4][0]
+        item = (family, address)
+        if item not in records:
+            records.append(item)
     return records
 
 
-def cname(host):
+def canonical_name(host):
     try:
-        return socket.gethostbyname_ex(host)[0] or None
+        canonical, _, _ = socket.gethostbyname_ex(host)
+        return canonical if canonical and canonical != host else None
     except socket.gaierror:
         return None
 
 
-def http_probe(host, timeout=5):
-    """Probe HTTP(S) endpoint non-destruktif. Kembalikan dict status."""
+def _ssl_context(insecure=False):
+    if not insecure:
+        return ssl.create_default_context()
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def _extract_title(body):
+    if not body:
+        return None
+    text = body.decode("utf-8", "ignore")
+    match = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S)
+    if not match:
+        return None
+    title = re.sub(r"\s+", " ", match.group(1)).strip()
+    return title[:200] or None
+
+
+def http_probe(host, timeout=5, insecure=False):
+    """
+    Probe HTTPS then HTTP. TLS verification is enabled by default.
+    Uses HEAD first, then a small GET only when needed for the HTML title.
+    """
     for scheme in ("https", "http"):
-        url = f"{scheme}://{host}"
+        url = f"{scheme}://{host}/"
+        context = _ssl_context(insecure) if scheme == "https" else None
         try:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            req = urllib.request.Request(url, method="HEAD",
-                                         headers={"User-Agent": "recon-scan/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-                return {"scheme": scheme, "status": r.status,
-                        "server": r.headers.get("Server"),
-                        "title": _guess_title(scheme, host)}
-        except urllib.error.HTTPError as e:
-            return {"scheme": scheme, "status": e.code,
-                    "server": e.headers.get("Server") if e.headers else None,
-                    "title": _guess_title(scheme, host)}
-        except Exception:
+            head = urllib.request.Request(
+                url,
+                method="HEAD",
+                headers={"User-Agent": "recon-scan/2.0"},
+            )
+            with urllib.request.urlopen(head, timeout=timeout, context=context) as response:
+                status = response.status
+                server = response.headers.get("Server")
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            server = exc.headers.get("Server") if exc.headers else None
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError):
             continue
+
+        title = None
+        try:
+            get = urllib.request.Request(
+                url,
+                method="GET",
+                headers={"User-Agent": "recon-scan/2.0", "Range": "bytes=0-65535"},
+            )
+            with urllib.request.urlopen(get, timeout=timeout, context=context) as response:
+                title = _extract_title(response.read(65536))
+                status = response.status
+                server = response.headers.get("Server") or server
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ssl.SSLError):
+            pass
+
+        return {
+            "scheme": scheme,
+            "status": status,
+            "server": server,
+            "title": title,
+        }
     return None
 
 
-def _guess_title(scheme, host):
-    return f"{scheme}://{host}"
+def scan_domain(domain, wordlist, on_progress=None, insecure=False):
+    domain = normalize_domain(domain)
+    results = {
+        "domain": domain,
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "hosts": [],
+        "stats": {"alive": 0, "dead": 0, "http": 0},
+    }
 
+    candidates = [domain] + [f"{sub}.{domain}" for sub in wordlist]
+    total = len(candidates)
 
-def scan_domain(domain, wordlist, on_progress=None):
-    """Enum subdomain + probe HTTP. Kembalikan dict hasil.
-    on_progress(done, total, host, alive, http, dead) dipanggil tiap iterasi
-    untuk visualisasi live."""
-    domain = domain.lower().strip()
-    results = {"domain": domain, "timestamp": datetime.datetime.now().isoformat(),
-               "hosts": [], "stats": {"alive": 0, "dead": 0, "http": 0}}
-    total = len(wordlist) + 1
-    done = 0
+    for done, host in enumerate(candidates, 1):
+        records = resolve(host)
+        alive = bool(records)
+        http = None
+        cname = None
 
-    # 1. resolve domain utama
-    main_records = resolve(domain)
-    main_cn = cname(domain)
-    main_http = http_probe(domain)
-    results["hosts"].append({
-        "host": domain, "records": main_records, "cname": main_cn,
-        "http": main_http, "is_alive": bool(main_records),
-    })
-    if main_records:
-        results["stats"]["alive"] += 1
-    if main_http:
-        results["stats"]["http"] += 1
-    done += 1
-    if on_progress:
-        on_progress(done, total, domain, bool(main_records),
-                    bool(main_http), results["stats"]["dead"])
-
-    # 2. enum subdomain
-    for sub in wordlist:
-        host = f"{sub}.{domain}"
-        recs = resolve(host)
-        if not recs:
+        if alive:
+            results["stats"]["alive"] += 1
+            cname = canonical_name(host)
+            http = http_probe(host, insecure=insecure)
+            if http:
+                results["stats"]["http"] += 1
+            results["hosts"].append({
+                "host": host,
+                "records": records,
+                "canonical_name": cname,
+                "http": http,
+                "is_alive": True,
+            })
+        else:
             results["stats"]["dead"] += 1
-            done += 1
-            if on_progress:
-                on_progress(done, total, host, False, False,
-                            results["stats"]["dead"])
-            continue
-        cn = cname(host)
-        http = http_probe(host)
-        results["hosts"].append({
-            "host": host, "records": recs, "cname": cn,
-            "http": http, "is_alive": True,
-        })
-        results["stats"]["alive"] += 1
-        if http:
-            results["stats"]["http"] += 1
-        done += 1
+
         if on_progress:
-            on_progress(done, total, host, True, bool(http),
-                        results["stats"]["dead"])
+            on_progress(
+                done,
+                total,
+                host,
+                alive,
+                bool(http),
+                results["stats"]["alive"],
+                results["stats"]["http"],
+                results["stats"]["dead"],
+            )
 
     return results
 
 
-def render_live(done, total, host, alive, http, dead):
-    """Visualisasi LIVE di terminal: progress bar + bar grafik yang ter-update
-    setiap kali sebuah subdomain dipindai."""
-    width = 40
-    pct = done / max(total, 1)
-    filled = int(width * pct)
-    bar = "#" * filled + "-" * (width - filled)
-    live = alive if alive else 0
-    hres = http if http else 0
-    # bar grafik ASCII untuk alive & http (skala ke total)
-    a_scale = max(total, 1)
-    alive_w = int(live / a_scale * 20)
-    http_w = int(hres / a_scale * 20)
-    # clear line & redraw
-    sys.stdout.write("\r\033[K")
-    sys.stdout.write(
-        f"[{bar}] {done}/{total} ({int(pct*100)}%)  "
-        f"last: {host}  {'ALIVE' if alive else 'dead'}"
-    )
-    sys.stdout.write(
-        f"\r\n\033[K    alive █{'█'*alive_w}{'░'*(20-alive_w)}  "
-        f"http █{'█'*http_w}{'░'*(20-http_w)}  "
-        f"dead={dead}"
-    )
-    sys.stdout.write("\033[F\033[K")  # naik 1 baris, bersihkan
-    sys.stdout.flush()
+def render_live(done, total, host, last_alive, last_http, alive_count, http_count, dead_count):
+    width = 36
+    ratio = done / max(total, 1)
+    filled = int(width * ratio)
+    progress = "#" * filled + "-" * (width - filled)
 
-
-def render_live_done(total, alive, http, dead):
-    """Tampilkan visualisasi akhir (bersih) setelah scan selesai."""
-    sys.stdout.write("\n\033[K")
-    a_scale = max(total, 1)
-    alive_w = int(alive / a_scale * 40)
-    http_w = int(http / a_scale * 40)
-    print("\n===== HASIL RECON (live summary) =====")
-    print(f"Total dipindai : {total}")
-    print(f"Alive          : {alive}  {'█'*alive_w}{'░'*(40-alive_w)}")
-    print(f"HTTP response  : {http}  {'█'*http_w}{'░'*(40-http_w)}")
-    print(f"No-DNS (dead)  : {dead}")
-    print("=====================================")
+    alive_w = int(20 * alive_count / max(total, 1))
+    http_w = int(20 * http_count / max(total, 1))
+    print(
+        f"\r[{progress}] {done}/{total} "
+        f"alive={alive_count} http={http_count} dead={dead_count} "
+        f"last={host} ({'alive' if last_alive else 'dead'})",
+        end="",
+        flush=True,
+    )
+    if done == total:
+        print()
+        print(f"alive {'█' * alive_w}{'░' * (20-alive_w)}")
+        print(f"http  {'█' * http_w}{'░' * (20-http_w)}")
 
 
 def render_html(results, out_path):
-    """Render laporan HTML interaktif dengan visualisasi (chart)."""
-    hosts = results["hosts"]
-    alive = results["stats"]["alive"]
-    http = results["stats"]["http"]
-    dead = results["stats"]["dead"]
+    status_counter = Counter(
+        str(host["http"]["status"])
+        for host in results["hosts"]
+        if host.get("http")
+    )
 
-    # agregasi status HTTP utk chart
-    from collections import Counter
-    status_counter = Counter()
-    for h in hosts:
-        if h.get("http"):
-            status_counter[str(h["http"]["status"])] += 1
-
-    rows = ""
-    for h in hosts:
-        recs = ", ".join(f"{t}:{a}" for t, a in h["records"]) if h["records"] else "-"
+    rows = []
+    for host in results["hosts"]:
+        records = ", ".join(
+            f"{family}:{address}" for family, address in host["records"]
+        ) or "-"
         http_cell = "-"
-        if h.get("http"):
-            s = h["http"]
-            http_cell = (f"{s['scheme']}:// → HTTP {s['status']}"
-                         + (f" [{s.get('server')}]" if s.get("server") else ""))
-        cn = h.get("cname") or "-"
-        rows += (f"<tr><td>{h['host']}</td><td>{recs}</td><td>{cn}</td>"
-                 f"<td>{http_cell}</td></tr>\n")
+        if host.get("http"):
+            response = host["http"]
+            parts = [
+                f"{response['scheme']}://",
+                f"HTTP {response['status']}",
+            ]
+            if response.get("server"):
+                parts.append(response["server"])
+            if response.get("title"):
+                parts.append(response["title"])
+            http_cell = " | ".join(parts)
 
-    # data chart
-    status_labels = json.dumps(list(status_counter.keys()))
-    status_vals = json.dumps(list(status_counter.values()))
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(host['host'])}</td>"
+            f"<td>{html.escape(records)}</td>"
+            f"<td>{html.escape(host.get('canonical_name') or '-')}</td>"
+            f"<td>{html.escape(http_cell)}</td>"
+            "</tr>"
+        )
 
-    html = f"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<title>Recon Report — {results['domain']}</title>
+    labels = json.dumps(list(status_counter.keys()))
+    values = json.dumps(list(status_counter.values()))
+    safe_domain = html.escape(results["domain"])
+    safe_timestamp = html.escape(results["timestamp"])
+
+    document = f"""<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>Recon Report — {safe_domain}</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
-body {{ font-family: -apple-system, sans-serif; margin: 2rem; background:#f5f7fa; color:#222; }}
-h1 {{ color:#2c3e50; }}
-.cards {{ display:flex; gap:1rem; margin:1rem 0; flex-wrap:wrap; }}
-.card {{ background:#fff; border-radius:10px; padding:1.2rem; box-shadow:0 2px 6px rgba(0,0,0,.08); min-width:140px; }}
-.card .n {{ font-size:2rem; font-weight:bold; color:#2980b9; }}
-.card .l {{ color:#7f8c8d; font-size:.85rem; }}
-table {{ border-collapse:collapse; width:100%; background:#fff; border-radius:8px; overflow:hidden; }}
-th,td {{ padding:.6rem; text-align:left; border-bottom:1px solid #eee; }}
-th {{ background:#34495e; color:#fff; }}
-tr:hover {{ background:#eef4fa; }}
-.chart-wrap {{ background:#fff; padding:1rem; border-radius:10px; margin-top:1.5rem; }}
-</style></head><body>
-<h1>Recon Report — {results['domain']}</h1>
-<p><small>Generated: {results['timestamp']} · defensive/non-destructive scan</small></p>
-<div class="cards">
-  <div class="card"><div class="n">{len(hosts)}</div><div class="l">Hosts checked</div></div>
-  <div class="card"><div class="n">{alive}</div><div class="l">Alive (resolve)</div></div>
-  <div class="card"><div class="n">{http}</div><div class="l">HTTP responding</div></div>
-  <div class="card"><div class="n">{dead}</div><div class="l">No DNS</div></div>
-</div>
-<div style="display:flex;gap:1.5rem;flex-wrap:wrap;margin-top:1.5rem;">
-  <div class="chart-wrap" style="flex:1;min-width:300px;">
-    <h3>HTTP Status Distribution</h3>
-    <canvas id="statusChart"></canvas>
-  </div>
-  <div class="chart-wrap" style="flex:1;min-width:300px;">
-    <h3>Alive vs No-DNS</h3>
-    <canvas id="aliveChart"></canvas>
-  </div>
-</div>
-<h2 style="margin-top:2rem;">Hosts</h2>
+body {{font-family:-apple-system,BlinkMacSystemFont,sans-serif;margin:2rem;background:#f5f7fa;color:#222}}
+.card {{background:#fff;border-radius:10px;padding:1rem;margin:.5rem;display:inline-block}}
+table {{border-collapse:collapse;width:100%;background:#fff}}
+th,td {{padding:.6rem;border-bottom:1px solid #ddd;text-align:left}}
+th {{background:#34495e;color:white}}
+</style>
+</head>
+<body>
+<h1>Recon Report — {safe_domain}</h1>
+<p>Generated: {safe_timestamp}</p>
+<div class="card">Alive: {results['stats']['alive']}</div>
+<div class="card">HTTP: {results['stats']['http']}</div>
+<div class="card">No DNS: {results['stats']['dead']}</div>
+<canvas id="statusChart"></canvas>
 <table>
-<thead><tr><th>Host</th><th>Records</th><th>CNAME</th><th>HTTP</th></tr></thead>
-<tbody>{rows}</tbody>
+<thead><tr><th>Host</th><th>A/AAAA</th><th>Canonical name</th><th>HTTP</th></tr></thead>
+<tbody>{''.join(rows)}</tbody>
 </table>
 <script>
-const statusLabels = {status_labels};
-const statusVals = {status_vals};
 new Chart(document.getElementById('statusChart'), {{
-  type: 'bar',
-  data: {{ labels: statusLabels, datasets: [{{ label:'Hosts', data: statusVals, backgroundColor:'#2980b9' }}] }}
-}});
-new Chart(document.getElementById('aliveChart'), {{
-  type: 'doughnut',
-  data: {{ labels: ['Alive', 'No DNS'],
-          datasets: [{{ data: [{alive},{dead}], backgroundColor:['#27ae60','#bdc3c7'] }}] }}
+  type:'bar',
+  data:{{labels:{labels},datasets:[{{label:'HTTP status',data:{values}}}]}}
 }});
 </script>
 </body></html>"""
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html)
+
+    with open(out_path, "w", encoding="utf-8") as handle:
+        handle.write(document)
+
+
+def load_wordlist(path):
+    with open(path, "r", encoding="utf-8") as handle:
+        values = []
+        for line in handle:
+            value = line.strip().lower()
+            if not value or value.startswith("#"):
+                continue
+            if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", value):
+                raise ValueError(f"subdomain label tidak valid: {value!r}")
+            values.append(value)
+    return list(dict.fromkeys(values))
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Recon scanner (subdomain/endpoint, defensive)")
-    ap.add_argument("domain", help="domain target (harus berwenang uji)")
-    ap.add_argument("--wordlist", metavar="FILE", help="file wordlist subdomain")
-    ap.add_argument("--report", metavar="FILE", help="simpan hasil JSON")
-    ap.add_argument("--html", metavar="FILE", help="hasil laporan HTML (visualisasi)")
-    ap.add_argument("--live", action="store_true",
-                    help="tampilkan visualisasi real-time selama proses scan")
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser(description="Authorized domain recon scanner")
+    parser.add_argument("domain", help="domain target, tanpa http://")
+    parser.add_argument("--wordlist", metavar="FILE")
+    parser.add_argument("--report", metavar="FILE", help="save JSON report")
+    parser.add_argument("--html", metavar="FILE", help="save HTML report")
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument(
+        "--insecure",
+        action="store_true",
+        help="disable TLS certificate verification (explicit opt-in)",
+    )
+    args = parser.parse_args()
 
-    wordlist = DEFAULT_WORDLIST
-    if args.wordlist:
-        try:
-            wordlist = [l.strip() for l in open(args.wordlist)
-                        if l.strip() and not l.startswith("#")]
-        except OSError as e:
-            print(f"  [!] wordlist error: {e}")
-            return
+    try:
+        domain = normalize_domain(args.domain)
+        wordlist = load_wordlist(args.wordlist) if args.wordlist else DEFAULT_WORDLIST
+    except (ValueError, OSError) as exc:
+        print(f"[!] input error: {exc}")
+        return 2
 
-    print(f"Scanning {args.domain} ({len(wordlist)} subdomains)...")
-    print("(gunakan --live untuk visualisasi real-time)\n" if not args.live else "")
-    cb = render_live if args.live else None
-    results = scan_domain(args.domain, wordlist, on_progress=cb)
+    print(f"Scanning {domain} ({len(wordlist)} subdomain labels)...")
+    callback = render_live if args.live else None
+    results = scan_domain(domain, wordlist, callback, insecure=args.insecure)
 
-    if args.live:
-        render_live_done(len(wordlist) + 1, results["stats"]["alive"],
-                         results["stats"]["http"], results["stats"]["dead"])
-
-    print(f"\n{'='*60}")
-    print(f"Domain: {args.domain}")
-    print(f"Alive: {results['stats']['alive']} | HTTP: {results['stats']['http']} | No-DNS: {results['stats']['dead']}")
-    print(f"{'-'*60}")
-    for h in results["hosts"]:
-        alive_mark = "●" if h["is_alive"] else "○"
-        http_info = ""
-        if h.get("http"):
-            http_info = f" HTTP {h['http']['status']}"
-        print(f"{alive_mark} {h['host']}{http_info}")
+    print(
+        f"Alive: {results['stats']['alive']} | "
+        f"HTTP: {results['stats']['http']} | "
+        f"No-DNS: {results['stats']['dead']}"
+    )
+    for host in results["hosts"]:
+        http = host.get("http")
+        detail = f" HTTP {http['status']}" if http else ""
+        print(f"● {host['host']}{detail}")
 
     if args.report:
-        with open(args.report, "w") as f:
-            json.dump(results, f, indent=2)
-        print(f"\nLaporan JSON: {args.report}")
+        with open(args.report, "w", encoding="utf-8") as handle:
+            json.dump(results, handle, indent=2, ensure_ascii=False)
+        print(f"JSON: {args.report}")
     if args.html:
         render_html(results, args.html)
-        print(f"Laporan HTML: {args.html}")
+        print(f"HTML: {args.html}")
 
-    print("\nCatatan: hanya untuk target yang Anda berwenang. Non-destruktif.")
-    print("Kuantitas subdomain terbatas; untuk recon penuh gunakan wordlist lebih besar.")
+    print("Gunakan hanya pada aset yang Anda miliki atau berwenang uji.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
